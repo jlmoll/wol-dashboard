@@ -4,6 +4,48 @@ const devices = ref<Device[]>([]), loading = ref(true), error = ref(''), showFor
 const discovered = ref<{ ip: string; mac: string; vendor: string }[]>([]), discovering = ref(false)
 const states = ref<Record<number, 'unknown' | 'starting' | 'online' | 'offline'>>({})
 const form = reactive({ name: '', mac: '' })
+const remotePcMac = useRuntimeConfig().public.remotePcMac
+const power = ref<{ device: Device; mode: 'immediate' | 'idle' } | null>(null)
+const powerToken = ref('')
+const sendingPower = ref(false)
+const feedback = ref('')
+useHead({ title: 'Pulso · Control remoto' })
+
+function supportsShutdown(mac: string) {
+    const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
+    return !!remotePcMac && normalize(mac) === normalize(remotePcMac)
+}
+
+function openPower(device: Device, mode: 'immediate' | 'idle') {
+    power.value = { device, mode }
+    powerToken.value = ''
+    feedback.value = ''
+    error.value = ''
+}
+
+async function sendPower() {
+    if (!power.value || sendingPower.value) return
+    const { device, mode } = power.value
+    sendingPower.value = true
+    error.value = ''
+    try {
+        await $fetch('/api/power', {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${powerToken.value.trim()}` },
+            body: { mac: device.mac, mode },
+        })
+        feedback.value = mode === 'immediate'
+            ? `Orden de apagado enviada a ${device.name}.`
+            : `Apagado programado para ${device.name} tras 10 minutos de inactividad.`
+        power.value = null
+    } catch (cause: unknown) {
+        error.value = (cause as { data?: { statusMessage?: string } }).data?.statusMessage
+            ?? 'No se pudo enviar la orden de apagado.'
+    } finally {
+        powerToken.value = ''
+        sendingPower.value = false
+    }
+}
 async function load() { loading.value = true; try { devices.value = await $fetch<Device[]>('/api/devices') } catch { error.value = 'No se pudo conectar con la API.' } finally { loading.value = false } }
 async function wake(id: number) {
     states.value[id] = 'starting'
@@ -46,16 +88,25 @@ onMounted(load)
     <main class="page">
         <header>
             <div>
-                <p class="eyebrow">WAKE CONTROL</p>
-                <h1>Mis dispositivos</h1>
-                <p class="muted">Enciende tus equipos con un toque.</p>
+                <h1>Pulso<span class="brand-dot">.</span></h1>
+                <p class="muted">Control remoto de tus equipos</p>
             </div><div class="header-actions"><button class="secondary" :disabled="discovering" @click="discover">{{ discovering ? 'Buscando…' : '⌕ Descubrir' }}</button><button class="primary" @click="showForm = !showForm">＋ Añadir</button></div>
         </header>
         <form v-if="showForm" class="form card" @submit.prevent="add"><input v-model="form.name" placeholder="Nombre"
                 required><input v-model="form.mac" placeholder="AA:BB:CC:DD:EE:FF"
                     pattern="^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
                 title="Formato esperado: AA:BB:CC:DD:EE:FF" required><button class="primary">Guardar</button></form>
-        <p v-if="error" class="error">{{ error }}</p>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p v-if="feedback" class="feedback" role="status">{{ feedback }}</p>
+        <form v-if="power" class="form card power-form" @submit.prevent="sendPower">
+            <div>
+                <h2>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Apagar tras 10 min de inactividad' }}</h2>
+                <p class="muted">{{ power.device.name }}</p>
+            </div>
+            <label>Token de apagado <input v-model="powerToken" type="password" autocomplete="off" required></label>
+            <button class="danger" :disabled="sendingPower">{{ sendingPower ? 'Enviando…' : 'Confirmar apagado' }}</button>
+            <button type="button" class="secondary" :disabled="sendingPower" @click="power = null; powerToken = ''">Cancelar</button>
+        </form>
         <section v-if="discovered.length" class="discovery card"><h2>Dispositivos encontrados</h2><div v-for="item in discovered" :key="item.mac" class="found"><span><strong>{{ item.ip }}</strong> · {{ item.mac }}<small>{{ item.vendor }}</small></span><button class="secondary" @click="useDiscovered(item)">Usar MAC</button></div></section>
         <section class="grid">
             <article v-for="device in devices" :key="device.id" class="card device">
@@ -63,7 +114,11 @@ onMounted(load)
                 <h2>{{ device.name }}</h2>
                 <p class="muted">{{ device.mac }}</p>
                 <div class="actions"><button class="wake" @click="wake(device.id)">⚡ Despertar</button><button
-                        class="delete" @click="remove(device.id)">×</button></div>
+                        class="delete" aria-label="Eliminar dispositivo" @click="remove(device.id)">×</button></div>
+                <div v-if="supportsShutdown(device.mac)" class="power-actions">
+                    <button class="danger" @click="openPower(device, 'immediate')">Apagar ahora</button>
+                    <button class="secondary" @click="openPower(device, 'idle')">En 10 min de inactividad</button>
+                </div>
             </article>
             <div v-if="!loading && !devices.length" class="empty card">Añade tu primer dispositivo.</div>
         </section>
@@ -95,12 +150,13 @@ header {
 
 .header-actions { display: flex; gap: 10px; }
 
-.eyebrow {
-    color: #8b9cff;
-    letter-spacing: .18em;
-    font-size: .75rem;
-    font-weight: 700
-}
+.brand-dot { color: #6ce8c6; }
+.power-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.power-form { align-items: end; }
+.power-form h2, .power-form p { margin: 0; }
+.power-form label { display: grid; gap: 6px; }
+.danger { background: #54283c; color: #ffdbe2; }
+.feedback { color: #6ce8c6; }
 
 h1 {
     font-size: clamp(2rem, 5vw, 3.5rem);
@@ -215,5 +271,9 @@ input {
     grid-column: 1/-1;
     text-align: center;
     padding: 60px
+}
+@media (max-width: 560px) {
+    header { align-items: flex-start; flex-direction: column; gap: 14px; }
+    .grid { grid-template-columns: 1fr; }
 }
 </style>

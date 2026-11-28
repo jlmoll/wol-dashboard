@@ -4,7 +4,9 @@ export default defineNuxtConfig({
   modules: ['@nuxt/eslint'],
   runtimeConfig: {
     backendBaseUrl: 'http://localhost:8080',
+    homeLlmBaseUrl: '',
     public: {
+      remotePcMac: '',
       apiBaseUrl: '/api',
     },
   },

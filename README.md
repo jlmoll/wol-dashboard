@@ -1,4 +1,4 @@
-# WOL Dashboard
+# Pulso
 
 Panel web para registrar dispositivos, comprobar si responden por TCP y enviar paquetes Wake-on-LAN.
 
@@ -14,3 +14,7 @@ host` para poder enviar el broadcast WOL a la LAN; el frontend accede a la API
 mediante `host.docker.internal`.
 
 La aplicación es web y no incluye cliente móvil.
+
+## Apagado remoto
+
+Configura `HOME_LLM_BASE_URL` con el origen de la API Home LLM y `REMOTE_PC_MAC` con la MAC Ethernet del PC que ejecuta el daemon. En producción, el Compose de infraestructura ya configura la URL interna de la API. Pulso muestra los botones en la tarjeta de esa MAC. En cada confirmación se solicita el `shutdownToken`, que se valida en Home LLM. Para apagar Windows, el daemon debe tener `allowShutdown: true`.
