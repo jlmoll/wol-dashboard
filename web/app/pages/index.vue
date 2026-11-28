@@ -8,6 +8,10 @@ const states = ref<Record<number, Status>>({})
 const discovered = ref<Found[]>([])
 const loading = ref(true)
 const scanning = ref(false)
+const workerOnline = ref<boolean | null>(null)
+const checkingPc = ref(true)
+const powerEffect = ref<'shutdown' | 'timer' | null>(null)
+const soundEnabled = ref(false)
 const showDiscovery = ref(false)
 const adding = ref(false)
 const saving = ref(false)
@@ -24,15 +28,70 @@ const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
 const remote = computed(() => devices.value.find(device => remoteMac && normalize(device.mac) === normalize(remoteMac)))
 const others = computed(() => devices.value.filter(device => device.id !== remote.value?.id))
 const statusLabels = { unknown: 'Sin comprobar', online: 'En línea', offline: 'Sin respuesta', starting: 'Arrancando' }
-const remoteStatus = computed(() => remote.value ? states.value[remote.value.id] ?? 'unknown' : 'unknown')
+const remoteStatus = computed<Status>(() => {
+    if (!remote.value) return 'unknown'
+    const network = states.value[remote.value.id]
+    if (workerOnline.value === true || network === 'online') return 'online'
+    if (network === 'starting') return 'starting'
+    return network === 'offline' && workerOnline.value === false ? 'offline' : 'unknown'
+})
+const remoteStatusLabel = computed(() => {
+    if (remoteStatus.value === 'offline') return 'Probablemente apagado'
+    if (remoteStatus.value === 'unknown' && checkingPc.value) return 'Comprobando'
+    return statusLabels[remoteStatus.value]
+})
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 let active = true
 let currentScan: Promise<Found[]> | undefined
+let lastScanAt = 0
+let nextPresenceCheck: ReturnType<typeof setTimeout> | undefined
+let clearEffect: ReturnType<typeof setTimeout> | undefined
+let audio: AudioContext | undefined
 useHead({ title: 'Pulso · Control remoto', meta: [{ name: 'theme-color', content: '#101315' }] })
 
 function message(cause: unknown, fallback: string) {
     const data = (cause as { data?: { error?: string; statusMessage?: string } } | null)?.data
     return data?.error ?? data?.statusMessage ?? fallback
+}
+
+const tones = {
+    enable: [392, 588, 784],
+    boot: [174, 261, 392, 587],
+    timer: [440, 440, 660],
+    shutdown: [587, 392, 196, 98],
+}
+
+function prepareSound() {
+    if (!soundEnabled.value || typeof AudioContext === 'undefined') return
+    try {
+        audio ??= new AudioContext()
+        if (audio.state === 'suspended') void audio.resume().catch(() => {})
+    } catch { /* Sound is optional. */ }
+}
+
+function playSound(effect: keyof typeof tones) {
+    if (!soundEnabled.value || !audio) return
+    const context = audio
+    for (const [index, frequency] of tones[effect].entries()) {
+        const start = context.currentTime + index * .075
+        const oscillator = context.createOscillator()
+        const volume = context.createGain()
+        oscillator.type = effect === 'shutdown' ? 'triangle' : 'sine'
+        oscillator.frequency.setValueAtTime(frequency, start)
+        volume.gain.setValueAtTime(.001, start)
+        volume.gain.exponentialRampToValueAtTime(.07, start + .025)
+        volume.gain.exponentialRampToValueAtTime(.001, start + .19)
+        oscillator.connect(volume).connect(context.destination)
+        oscillator.start(start)
+        oscillator.stop(start + .2)
+    }
+}
+
+function toggleSound() {
+    soundEnabled.value = !soundEnabled.value
+    try { localStorage.setItem('pulso-sound', soundEnabled.value ? 'on' : 'off') } catch { /* Private storage may be unavailable. */ }
+    prepareSound()
+    playSound('enable')
 }
 
 async function load() {
@@ -44,6 +103,7 @@ async function load() {
 
 function scan() {
     if (!currentScan) {
+        lastScanAt = Date.now()
         currentScan = $fetch<Found[]>('/api/discover', { timeout: 12000, retry: 0 }).then(found => {
             const seen = new Set(found.map(item => normalize(item.mac)))
             for (const device of devices.value) {
@@ -53,6 +113,10 @@ function scan() {
                 }
             }
             return found
+        }).catch(cause => {
+            const id = remote.value?.id
+            if (id !== undefined && states.value[id] !== 'starting') states.value[id] = 'unknown'
+            throw cause
         }).finally(() => { currentScan = undefined })
     }
     return currentScan
@@ -72,8 +136,36 @@ async function inspect(discovery = false) {
     finally { scanning.value = false }
 }
 
+async function refreshPresence() {
+    const id = remote.value?.id
+    if (id !== undefined) {
+        const previous = workerOnline.value
+        try {
+            workerOnline.value = (await $fetch<{ online: boolean | null }>('/api/presence', { timeout: 3500, retry: 0 })).online
+        } catch { workerOnline.value = null }
+        if (workerOnline.value !== true && (previous === true || Date.now() - lastScanAt >= 20000)) {
+            if (previous === true && states.value[id] === 'online') {
+                states.value[id] = 'unknown'
+                checkingPc.value = true
+            }
+            await scan().catch(() => {})
+        }
+    }
+    checkingPc.value = false
+    if (active) nextPresenceCheck = setTimeout(refreshPresence, 5000)
+}
+
+function showWake(device: Device) {
+    const isRemote = device.id === remote.value?.id
+    const status = isRemote ? remoteStatus.value : states.value[device.id] ?? 'unknown'
+    if (isRemote && checkingPc.value && status === 'unknown') return false
+    return status !== 'online' && !(status === 'unknown' && scanning.value)
+}
+
 async function wake(device: Device) {
-    if (states.value[device.id] === 'starting') return
+    if (!showWake(device) || states.value[device.id] === 'starting') return
+    prepareSound()
+    playSound('boot')
     const previous = states.value[device.id] ?? 'unknown'
     states.value[device.id] = 'starting'
     error.value = ''
@@ -89,6 +181,11 @@ async function wake(device: Device) {
     for (let attempt = 0; active && attempt < 15; attempt++) {
         await pause(5000)
         if (!active) return
+        if (device.id === remote.value?.id && workerOnline.value === true) {
+            states.value[device.id] = 'online'
+            notice.value = device.name + ' ya responde en la red.'
+            return
+        }
         try {
             const found = await scan()
             if (found.some(item => normalize(item.mac) === normalize(device.mac))) {
@@ -127,6 +224,7 @@ function useFound(item: Found) {
 }
 
 async function openPower(device: Device, mode: Mode) {
+    if (workerOnline.value !== true) return
     power.value = { device, mode }
     token.value = ''
     powerError.value = ''
@@ -147,6 +245,7 @@ function clearPower() {
 
 async function sendPower() {
     if (!power.value || sending.value || !token.value.trim()) return
+    prepareSound()
     const { device, mode } = power.value
     sending.value = true
     powerError.value = ''
@@ -161,20 +260,40 @@ async function sendPower() {
             : order.mode === 'idle'
                 ? 'Temporizador aceptado para ' + device.name + ' · ' + Math.round(order.delay_ms / 60000) + ' min.'
                 : 'Ya hay una orden de apagado pendiente para ' + device.name + '.'
+        if (order.mode === 'immediate' || order.mode === 'idle') {
+            clearTimeout(clearEffect)
+            powerEffect.value = order.mode === 'immediate' ? 'shutdown' : 'timer'
+            playSound(powerEffect.value)
+            clearEffect = setTimeout(() => { powerEffect.value = null }, 2200)
+        }
         powerDialog.value?.close()
     } catch (cause) { powerError.value = message(cause, 'No se pudo enviar la orden de apagado.') }
     finally { token.value = ''; sending.value = false }
 }
 
-onMounted(async () => { await load(); if (devices.value.length) await inspect() })
-onUnmounted(() => { active = false })
+onMounted(async () => {
+    try { soundEnabled.value = localStorage.getItem('pulso-sound') === 'on' } catch { /* Private storage may be unavailable. */ }
+    await load()
+    if (!active) return
+    if (devices.value.length) void inspect()
+    void refreshPresence()
+})
+onUnmounted(() => {
+    active = false
+    clearTimeout(nextPresenceCheck)
+    clearTimeout(clearEffect)
+    if (audio) void audio.close().catch(() => {})
+})
 </script>
 
 <template>
     <main class="shell">
         <header class="masthead">
             <a class="brand" href="/" aria-label="Pulso, inicio"><span class="brand-mark" aria-hidden="true"><i /><i /><i /></span>Pulso<span class="brand-point">.</span></a>
-            <button class="quiet scan" :disabled="scanning" @click="inspect()"><span class="refresh" aria-hidden="true">↻</span>{{ scanning ? 'Comprobando' : 'Comprobar red' }}</button>
+            <div class="mast-tools">
+                <button class="quiet scan" :disabled="scanning" @click="inspect()"><span class="refresh" :class="{ spinning: scanning }" aria-hidden="true">↻</span>{{ scanning ? 'Comprobando' : 'Comprobar red' }}</button>
+                <button class="quiet sound" :aria-pressed="soundEnabled" :title="soundEnabled ? 'Silenciar efectos' : 'Activar efectos de sonido'" aria-label="Efectos de sonido" @click="toggleSound"><span aria-hidden="true">◖<i />))</span></button>
+            </div>
         </header>
 
         <p v-if="error" class="banner error" role="alert">{{ error }}</p>
@@ -182,9 +301,9 @@ onUnmounted(() => { active = false })
         <p v-if="loading && !devices.length" class="banner" role="status">Cargando equipos…</p>
 
         <section v-if="remote" class="console" aria-label="Control remoto principal">
-            <div class="machine" :data-status="remoteStatus">
+            <div class="machine" :data-status="remoteStatus" :data-effect="powerEffect">
                 <div class="machine-bar">
-                    <span class="status" :class="remoteStatus" role="status"><i />{{ statusLabels[remoteStatus] }}</span>
+                    <span class="status" :class="remoteStatus" role="status"><i />{{ remoteStatusLabel }}</span>
                     <span class="machine-mac">{{ remote.mac }}</span>
                 </div>
                 <div class="machine-copy">
@@ -193,6 +312,7 @@ onUnmounted(() => { active = false })
                 </div>
                 <div class="art" aria-hidden="true">
                     <span class="orbit outer" /><span class="orbit inner" /><span class="orbit cross" />
+                    <span class="energy-field" /><span class="power-wave" /><span class="power-flash" />
                     <div class="tower">
                         <span class="tower-top" /><span class="tower-side" />
                         <span class="tower-face"><i class="indicator" /><b class="fan" /><b class="fan" /><b class="fan" /><i class="vent" /></span>
@@ -201,19 +321,19 @@ onUnmounted(() => { active = false })
             </div>
 
             <div class="controls">
-                <button class="command command-wake" :disabled="remoteStatus === 'starting'" @click="wake(remote)">
+                <button v-if="showWake(remote)" class="command command-wake" :disabled="remoteStatus === 'starting'" @click="wake(remote)">
                     <span class="command-icon" aria-hidden="true">⏻</span>
                     <span><strong>{{ remoteStatus === 'starting' ? 'Arrancando…' : 'Encender' }}</strong><small>Wake-on-LAN</small></span>
                     <span class="arrow" aria-hidden="true">↗</span>
                 </button>
-                <button class="command command-timer" @click="openPower(remote, 'idle')">
+                <button v-if="remoteStatus === 'online'" class="command command-timer" :disabled="!workerOnline" @click="openPower(remote, 'idle')">
                     <span class="command-icon clock" aria-hidden="true" />
                     <span><strong>Programar apagado</strong><small>Tras 10 min de inactividad</small></span>
                     <span class="arrow" aria-hidden="true">›</span>
                 </button>
-                <button class="command command-stop" @click="openPower(remote, 'immediate')">
+                <button v-if="remoteStatus === 'online'" class="command command-stop" :disabled="!workerOnline" @click="openPower(remote, 'immediate')">
                     <span class="command-icon stop" aria-hidden="true" />
-                    <span><strong>Apagar ahora</strong><small>Requiere confirmación</small></span>
+                    <span><strong>Apagar ahora</strong><small>{{ workerOnline ? 'Requiere confirmación' : 'Daemon sin conexión' }}</small></span>
                     <span class="arrow" aria-hidden="true">›</span>
                 </button>
             </div>
@@ -243,7 +363,7 @@ onUnmounted(() => { active = false })
             <div v-for="device in others" :key="device.id" class="row device">
                 <div><strong>{{ device.name }}</strong><small>{{ device.mac }} · {{ statusLabels[states[device.id] ?? 'unknown'] }}</small></div>
                 <div class="tools">
-                    <button class="outline" :disabled="states[device.id] === 'starting'" @click="wake(device)">{{ states[device.id] === 'starting' ? 'Arrancando…' : 'Encender' }}</button>
+                    <button v-if="showWake(device)" class="outline" :disabled="states[device.id] === 'starting'" @click="wake(device)">{{ states[device.id] === 'starting' ? 'Arrancando…' : 'Encender' }}</button>
                     <button class="quiet remove" :aria-label="'Quitar ' + device.name" @click="remove(device)">×</button>
                 </div>
             </div>
@@ -359,9 +479,98 @@ input{width:100%;min-height:47px;padding:10px 12px;border:1px solid #49574a;bord
 }
 @media(min-width:820px){
   .shell{padding-inline:32px}.masthead{min-height:100px}.console{grid-template-columns:minmax(0,1.6fr) minmax(0,.95fr);gap:12px}.machine{min-height:400px;padding:24px 28px}
-  .controls{grid-template-rows:1.25fr 1fr 1fr;gap:12px}.command{padding:16px 20px;grid-template-columns:41px minmax(0,1fr) 20px;gap:12px}.command strong{font-size:1.23rem}.command small{font-size:.83rem}
+  .controls{grid-auto-rows:1fr;gap:12px}.controls:has(.command-wake){grid-template-rows:1.25fr 1fr 1fr}.command{padding:16px 20px;grid-template-columns:41px minmax(0,1fr) 20px;gap:12px}.command strong{font-size:1.23rem}.command small{font-size:.83rem}
   .command-icon{width:36px;height:36px}.clock::after{left:17px;top:12px}.inventory{margin-top:38px}
   .art{inset:24px 0 62px}.orbit{left:72%;width:250px}.orbit.inner{width:188px}.orbit.cross{width:312px}.tower{left:72%;transform:translate(-50%,-50%) rotate(-9deg) scale(1.31)}
 }
+/* Las capas del efecto comparten centro con la torre y no alteran el layout. */
+.art { --core-x: 62%; }
+.energy-field, .power-wave, .power-flash {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+.energy-field {
+  width: 235px;
+  aspect-ratio: 1;
+  top: 48%; left: var(--core-x);
+  translate: -50% -50%;
+  background: conic-gradient(from 0deg, transparent 63%, #dafd7824 90%, #eaff9c8a);
+  mask-image: radial-gradient(circle, #000 25%, transparent 71%);
+  border-radius: 50%;
+}
+.power-wave {
+  width: 225px;
+  aspect-ratio: 1;
+  top: 48%; left: var(--core-x);
+  translate: -50% -50%;
+  border: 1px solid #e9ffa2;
+  border-radius: 50%;
+  box-shadow: 0 0 17px #dfff83, inset 0 0 18px #dfff83;
+}
+.power-flash {
+  inset: -45px 0;
+  background: linear-gradient(0deg, transparent 37%, #d9ff8d08 48%, #eeffb641 50%, #d9ff8d08 52%, transparent 63%);
+}
+.machine[data-status="starting"] .energy-field { animation: charge-radar 1.9s linear infinite; }
+.machine[data-status="starting"] .power-wave { animation: ignition-wave 1.9s ease-out infinite; }
+.machine[data-status="starting"] .fan { animation: spin-up .35s linear infinite; }
+.machine[data-status="starting"] .power-flash { animation: startup-sweep 1.8s ease-in-out infinite; }
+.machine[data-effect="shutdown"] .power-wave {
+  border-color: #ffaba7;
+  box-shadow: 0 0 27px #ff9e93, inset 0 0 22px #ffb1a4;
+  animation: shutdown-wave 1.55s cubic-bezier(.2,.8,.3,1) both;
+}
+.machine[data-effect="shutdown"] .tower { animation: power-down 1.8s ease-in-out both; }
+.machine[data-effect="shutdown"] .power-flash { animation: terminal-flash 1.35s ease-out both; }
+.machine[data-effect="timer"] .power-wave {
+  border-color: #ffd58a;
+  box-shadow: 0 0 20px #ffd58a, inset 0 0 18px #ffd58a;
+  animation: ignition-wave 1s ease-out 2;
+}
+@keyframes charge-radar { from { opacity: .85; rotate: 0deg; } to { opacity: .85; rotate: 360deg; } }
+@keyframes ignition-wave { 0% { opacity: .85; scale: .28; } 74%,100% { opacity: 0; scale: 1.37; } }
+@keyframes spin-up { to { rotate: 360deg; } }
+@keyframes startup-sweep { 0% { opacity:0; translate:0 -65%; } 25% { opacity:1; } 80%,100% { opacity:0; translate:0 65%; } }
+@keyframes shutdown-wave { 0% { opacity:0; scale:1.5; } 25% { opacity:1; } 72%,100% { opacity:0; scale:.12; } }
+@keyframes power-down { 0%,100% { opacity:1; } 26% { filter:brightness(1.6) hue-rotate(305deg); } 56%,74% { opacity:.24; filter:brightness(.55) saturate(.2); } }
+@keyframes terminal-flash { 0% { opacity:0; scale:1 1; } 38% { opacity:.8; scale:1 .075; } 65%,100% { opacity:0; scale:.05 .015; } }
+@media(min-width:820px) {
+  .art { --core-x: 72%; }
+  .controls:not(:has(.command-timer)) { grid-template-rows:none; grid-auto-rows:auto; align-content:center; }
+}
+.mast-tools { display:flex; align-items:center; gap:5px; }
+.sound { min-width:44px; padding:0 5px; text-align:center; font-family:ui-monospace,monospace; }
+.sound span { position:relative; display:inline-block; font-size:.91rem; }
+.sound i { position:absolute; top:50%; left:0; width:100%; border-top:1px solid currentColor; rotate:-42deg; }
+.sound[aria-pressed="true"] { background:#d0f57317; color:var(--lime); }
+.sound[aria-pressed="true"] i { display:none; }
+.refresh { display:inline-block; }
+.refresh.spinning { animation:spin-up 1s linear infinite; }
+.masthead { animation:arrival .6s ease-out both; }
+.machine { animation:machine-entry .85s cubic-bezier(.16,1,.3,1) both; }
+.machine::before { animation:grid-entry 1.15s .15s ease-out both; }
+.machine-copy { animation:arrival .72s .18s cubic-bezier(.16,1,.3,1) both; }
+.tower-face { animation:boot-glass 1.4s .2s both; }
+.command { animation:arrival .68s cubic-bezier(.16,1,.3,1) both; }
+.command:nth-child(1) { animation-delay:.22s; }
+.command:nth-child(2) { animation-delay:.31s; }
+.command:nth-child(3) { animation-delay:.40s; }
+.command .arrow { transition:translate .2s ease; }
+.command:not(:disabled):hover .arrow { translate:3px 0; }
+.inventory { animation:arrival .65s .39s ease-out both; }
+.banner,.discovery,.add-form { animation:arrival .34s ease-out both; }
+.status.online i { animation:signal 2.6s ease-out infinite; }
+.power-sheet[open] { animation:sheet-entry .42s cubic-bezier(.16,1,.3,1) both; }
+.power-sheet[open]::backdrop { animation:appear .3s ease-out both; }
+.sheet-actions button { transition:background .2s,translate .2s; }
+.sheet-actions button:not(:disabled):active { translate:0 2px; }
+@keyframes arrival { from { opacity:0;translate:0 14px } to { opacity:1;translate:0 0 } }
+@keyframes machine-entry { from { opacity:0;clip-path:inset(6% 3% 12% 3% round 25px);translate:0 17px } to { opacity:1;clip-path:inset(0 round 25px);translate:0 0 } }
+@keyframes grid-entry { from { opacity:0;scale:1.12 } to { opacity:1;scale:1 } }
+@keyframes boot-glass { 0% { filter:brightness(.68) } 48% { filter:brightness(1.3) } 100% { filter:brightness(1) } }
+@keyframes sheet-entry { from { opacity:0;translate:0 45px } to { opacity:1;translate:0 0 } }
+@keyframes appear { from { opacity:0 } to { opacity:1 } }
+@keyframes signal { 0%,50% { box-shadow:0 0 0 0 #dfff8255 } 85%,100% { box-shadow:0 0 0 6px #dfff8200 } }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 </style>
