@@ -16,6 +16,8 @@ services:
       - app
     depends_on:
       - backend
+    volumes:
+      - power_sessions:/app/data/power-sessions
 
   backend:
     build:
@@ -39,3 +41,4 @@ networks:
 
 volumes:
   wol_data:
+  power_sessions:

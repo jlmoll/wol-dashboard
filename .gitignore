@@ -9,3 +9,5 @@ coverage/
 mobile/android/
 mobile/ios/
 backend/tmp/
+
+/web/data/power-sessions/

@@ -23,6 +23,9 @@ const powerDialog = ref<HTMLDialogElement>()
 const token = ref('')
 const sending = ref(false)
 const powerError = ref('')
+const remembered = ref(false)
+const checkingSession = ref(false)
+const powerHeaders = { 'x-pulso-request': '1' }
 const remoteMac = useRuntimeConfig().public.remotePcMac
 const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
 const remote = computed(() => devices.value.find(device => remoteMac && normalize(device.mac) === normalize(remoteMac)))
@@ -36,10 +39,16 @@ const remoteStatus = computed<Status>(() => {
     return network === 'offline' && workerOnline.value === false ? 'offline' : 'unknown'
 })
 const remoteStatusLabel = computed(() => {
-    if (remoteStatus.value === 'offline') return 'Probablemente apagado'
+    if (remoteStatus.value === 'offline') return 'Sin señal'
     if (remoteStatus.value === 'unknown' && checkingPc.value) return 'Comprobando'
     return statusLabels[remoteStatus.value]
 })
+const stateWord = computed(() => ({
+    online: 'Encendido',
+    offline: 'Apagado',
+    starting: 'Arrancando',
+    unknown: 'Sin confirmar',
+})[remoteStatus.value])
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 let active = true
 let currentScan: Promise<Found[]> | undefined
@@ -223,11 +232,29 @@ function useFound(item: Found) {
     adding.value = true
 }
 
+async function refreshPowerSession() {
+    checkingSession.value = true
+    try { remembered.value = (await $fetch<{ remembered: boolean }>('/api/power/session')).remembered }
+    catch { remembered.value = false }
+    finally { checkingSession.value = false }
+}
+
+async function forgetPowerToken() {
+    checkingSession.value = true
+    powerError.value = ''
+    try {
+        await $fetch('/api/power/session', { method: 'DELETE', headers: powerHeaders })
+        remembered.value = false
+    } catch (cause) { powerError.value = message(cause, 'No se pudo olvidar el token.') }
+    finally { checkingSession.value = false }
+}
+
 async function openPower(device: Device, mode: Mode) {
     if (workerOnline.value !== true) return
     power.value = { device, mode }
     token.value = ''
     powerError.value = ''
+    void refreshPowerSession()
     await nextTick()
     powerDialog.value?.showModal()
 }
@@ -244,17 +271,18 @@ function clearPower() {
 }
 
 async function sendPower() {
-    if (!power.value || sending.value || !token.value.trim()) return
+    if (!power.value || sending.value || checkingSession.value || (!remembered.value && !token.value.trim())) return
     prepareSound()
     const { device, mode } = power.value
     sending.value = true
     powerError.value = ''
     try {
-        const order = await $fetch<{ mode: string; delay_ms: number }>('/api/power', {
+        const order = await $fetch<{ mode: string; delay_ms: number; remembered: boolean }>('/api/power', {
             method: 'POST', retry: 0,
-            headers: { Authorization: 'Bearer ' + token.value.trim() },
+            headers: remembered.value ? powerHeaders : { ...powerHeaders, Authorization: 'Bearer ' + token.value.trim() },
             body: { mac: device.mac, mode },
         })
+        remembered.value = order.remembered
         notice.value = order.mode === 'immediate'
             ? 'Orden de apagado aceptada para ' + device.name + '.'
             : order.mode === 'idle'
@@ -267,7 +295,10 @@ async function sendPower() {
             clearEffect = setTimeout(() => { powerEffect.value = null }, 2200)
         }
         powerDialog.value?.close()
-    } catch (cause) { powerError.value = message(cause, 'No se pudo enviar la orden de apagado.') }
+    } catch (cause) {
+        if ((cause as { statusCode?: number }).statusCode === 401) remembered.value = false
+        powerError.value = message(cause, 'No se pudo enviar la orden de apagado.')
+    }
     finally { token.value = ''; sending.value = false }
 }
 
@@ -308,7 +339,7 @@ onUnmounted(() => {
                 </div>
                 <div class="machine-copy">
                     <h1>{{ remote.name }}</h1>
-                    <p>Control remoto</p>
+                    <p :key="remoteStatus" class="state-word">{{ stateWord }}</p>
                 </div>
                 <div class="art" aria-hidden="true">
                     <span class="orbit outer" /><span class="orbit inner" /><span class="orbit cross" />
@@ -379,11 +410,16 @@ onUnmounted(() => {
                 <div class="sheet-handle" aria-hidden="true" />
                 <h2 id="power-title" tabindex="-1" autofocus>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Programar apagado' }}</h2>
                 <p>{{ power.device.name }} · {{ power.mode === 'immediate' ? 'Windows recibirá la orden en cuanto el daemon la recoja.' : 'Windows esperará 10 minutos de inactividad y a que termine la cola.' }}</p>
-                <label>Token de apagado<input v-model="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+                <p v-if="checkingSession" role="status">Comprobando el token guardado…</p>
+                <div v-else-if="remembered" class="remembered">
+                    <span>✓ Token recordado</span>
+                    <button type="button" class="quiet" :disabled="sending" @click="forgetPowerToken">Olvidar</button>
+                </div>
+                <label v-else>Token de apagado<input v-model="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
                 <p v-if="powerError" class="inline-error" role="alert">{{ powerError }}</p>
                 <div class="sheet-actions">
                     <button type="button" class="outline" :disabled="sending" @click="closePower">Cancelar</button>
-                    <button class="confirm" :class="{ destructive: power.mode === 'immediate' }" :disabled="sending || !token.trim()">{{ sending ? 'Enviando…' : power.mode === 'immediate' ? 'Confirmar apagado' : 'Activar temporizador' }}</button>
+                    <button class="confirm" :class="{ destructive: power.mode === 'immediate' }" :disabled="sending || checkingSession || (!remembered && !token.trim())">{{ sending ? 'Enviando…' : power.mode === 'immediate' ? 'Confirmar apagado' : 'Activar temporizador' }}</button>
                 </div>
             </form>
         </dialog>
@@ -391,7 +427,9 @@ onUnmounted(() => {
 </template>
 
 <style>
-:root{color-scheme:dark;--base:#101315;--panel:#181c1f;--stroke:#353d3d;--muted:#aab5b0;--ink:#f1f5eb;--lime:#dbfc78;--red:#ffb5b4;font-family:"Segoe UI",system-ui,sans-serif;background:var(--base);color:var(--ink)}
+@font-face { font-family: Oxanium; src:url('/fonts/Oxanium.ttf') format('truetype'); font-weight:200 800; font-display:swap; }
+@font-face { font-family:'Space Grotesk'; src:url('/fonts/SpaceGrotesk.ttf') format('truetype'); font-weight:300 700; font-display:swap; }
+:root{color-scheme:dark;--base:#101315;--panel:#181c1f;--stroke:#353d3d;--muted:#aab5b0;--ink:#f1f5eb;--lime:#dbfc78;--red:#ffb5b4;font-family:"Space Grotesk","Segoe UI",system-ui,sans-serif;background:var(--base);color:var(--ink)}
 *,*::before,*::after{box-sizing:border-box}
 body{margin:0;min-width:290px;background:radial-gradient(ellipse at 90% -10%,#293421 0%,transparent 42%),var(--base)}
 button,input{font:inherit}
@@ -572,5 +610,61 @@ input{width:100%;min-height:47px;padding:10px 12px;border:1px solid #49574a;bord
 @keyframes sheet-entry { from { opacity:0;translate:0 45px } to { opacity:1;translate:0 0 } }
 @keyframes appear { from { opacity:0 } to { opacity:1 } }
 @keyframes signal { 0%,50% { box-shadow:0 0 0 0 #dfff8255 } 85%,100% { box-shadow:0 0 0 6px #dfff8200 } }
+.brand,.machine-copy h1,.state-word,.sheet h2 { font-family:Oxanium,"Space Grotesk",system-ui,sans-serif; }
+.brand { letter-spacing:-.065em; }
+.machine-copy h1 { letter-spacing:-.055em; font-size:clamp(1.9rem,11.7cqi,5.25rem); }
+.machine-copy .state-word {
+  margin:10px 0 0;
+  color:#c4cdc3;
+  font-size:clamp(1rem,6.6cqi,2.9rem);
+  line-height:1.14;
+  text-transform:uppercase;
+  font-weight:790;
+  letter-spacing:.04em;
+}
+.state-word { animation:state-reveal .66s cubic-bezier(.16,1,.3,1) both; }
+.machine[data-status="online"] {
+  border-color:#82994b;
+  background:radial-gradient(ellipse at 70% 44%,#52652c 1%,#26371f 40%,#171e18 78%);
+  box-shadow:inset 0 1px 0 #d9ff8552,0 15px 44px #a7f36713;
+}
+.machine[data-status="online"] .state-word { color:var(--lime); text-shadow:0 0 27px #d8ff717a; }
+.machine[data-status="online"]:not([data-effect]) .tower { animation:chassis-hover 4.3s ease-in-out infinite; }
+.machine[data-status="online"] .orbit.outer {
+  border-color:#d9fc7e75;
+  box-shadow:0 0 28px #dcff781f,inset 0 0 20px #dcff781f;
+}
+.machine[data-status="online"] .art::after {
+  content:"";
+  position:absolute;
+  top:81%;
+  left:var(--core-x);
+  width:124px;
+  height:20px;
+  translate:-50% 0;
+  border-radius:50%;
+  background:#d9ff7b88;
+  filter:blur(16px);
+  animation:halo-breathe 4.3s ease-in-out infinite;
+}
+@keyframes state-reveal {
+  from { opacity:0;filter:blur(7px);translate:0 9px; }
+  to { opacity:1;filter:blur(0);translate:0 0; }
+}
+@keyframes chassis-hover { 0%,100% { translate:0 0; } 50% { translate:0 -7px; } }
+@keyframes halo-breathe { 0%,100% { opacity:.52;scale:1 1; } 50% { opacity:.84;scale:1.18 1.25; } }
+.machine[data-status="online"] .fan { animation:spin-up 1.05s linear infinite; }
+.machine[data-status="online"] .fan:nth-of-type(2) { animation-duration:1.23s; animation-direction:reverse; }
+.machine[data-status="online"] .fan:nth-of-type(3) { animation-duration:.91s; }
+.machine[data-status="offline"] {
+  border-color:#3e4144;
+  background:radial-gradient(ellipse at 77% 52%,#272e34,#1d2226 47%,#171a1d 78%);
+}
+.machine[data-status="offline"] .art { filter:grayscale(.95) brightness(.62); }
+.machine[data-status="offline"] .indicator { background:#363d40; box-shadow:none; }
+.machine[data-status="offline"] .state-word { color:#ffbb9a; text-shadow:0 0 27px #f38b5d3d; }
+.machine[data-status="offline"] .orbit.outer { border-color:#a2907847; }
+.machine[data-status="starting"] .state-word { color:#ffe198; }
+.remembered { display:flex;align-items:center;justify-content:space-between;gap:10px;color:#e3f6ce;font-size:.89rem; }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 </style>

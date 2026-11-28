@@ -1,10 +1,12 @@
 export default defineEventHandler(async (event) => {
+  requirePowerRequest(event)
   const config = useRuntimeConfig(event)
   if (!config.homeLlmBaseUrl || !config.public.remotePcMac) {
     throw createError({ statusCode: 503, statusMessage: 'Control remoto sin configurar' })
   }
 
-  const authorization = getHeader(event, 'authorization')
+  const supplied = getHeader(event, 'authorization')
+  const authorization = supplied ?? await readPowerSession(event)
   if (!authorization || !/^Bearer [^\s]{1,512}$/.test(authorization)) {
     throw createError({ statusCode: 401, statusMessage: 'Introduce el token de apagado' })
   }
@@ -18,8 +20,9 @@ export default defineEventHandler(async (event) => {
     throw createError({ statusCode: 400, statusMessage: 'Modo de apagado inválido' })
   }
 
+  let order: Record<string, unknown>
   try {
-    const order = await $fetch(new URL('/shutdown', config.homeLlmBaseUrl).toString(), {
+    order = await $fetch<Record<string, unknown>>(new URL('/shutdown', config.homeLlmBaseUrl).toString(), {
       method: 'POST',
       headers: { authorization },
       body: { mode: body.mode },
@@ -27,11 +30,25 @@ export default defineEventHandler(async (event) => {
       retry: 0,
       timeout: 5000,
     })
-    setResponseStatus(event, 202)
-    return order
   } catch (error) {
     const status = (error as { response?: { status?: number } }).response?.status
-    if (status === 401) throw createError({ statusCode: 401, statusMessage: 'Token de apagado incorrecto' })
+    if (status === 401) {
+      if (!supplied) await forgetPowerSession(event)
+      throw createError({ statusCode: 401, statusMessage: 'Token de apagado incorrecto o caducado' })
+    }
     throw createError({ statusCode: 502, statusMessage: 'La Raspberry no aceptó la orden de apagado' })
   }
+
+  let remembered = !supplied
+  if (supplied) {
+    try {
+      await forgetPowerSession(event)
+      await rememberPowerSession(event, authorization)
+      remembered = true
+    } catch {
+      // La orden ya fue aceptada. Se devuelve el resultado aunque falle el guardado.
+    }
+  }
+  setResponseStatus(event, 202)
+  return { ...order, remembered }
 })

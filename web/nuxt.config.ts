@@ -5,6 +5,7 @@ export default defineNuxtConfig({
   runtimeConfig: {
     backendBaseUrl: 'http://localhost:8080',
     homeLlmBaseUrl: '',
+    powerSessionDirectory: './data/power-sessions',
     public: {
       remotePcMac: '',
       apiBaseUrl: '/api',
