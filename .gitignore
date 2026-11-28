@@ -9,3 +9,7 @@ coverage/
 mobile/android/
 mobile/ios/
 backend/tmp/
+
+/windows/bin/
+/windows/obj/
+/windows/*.local.json

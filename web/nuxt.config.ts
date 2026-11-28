@@ -5,8 +5,7 @@ export default defineNuxtConfig({
   runtimeConfig: {
     backendBaseUrl: 'http://localhost:8080',
     homeLlmBaseUrl: '',
-    homeLlmShutdownToken: '',
-    homeLlmShutdownSocket: '',
+    controlSocket: '',
     public: {
       remotePcMac: '',
       apiBaseUrl: '/api',

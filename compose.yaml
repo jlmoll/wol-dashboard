@@ -7,7 +7,7 @@ services:
     environment:
       NUXT_PUBLIC_API_BASE_URL: /api
       NUXT_HOME_LLM_BASE_URL: ${HOME_LLM_BASE_URL:-}
-      NUXT_HOME_LLM_SHUTDOWN_TOKEN: ${HOME_LLM_SHUTDOWN_TOKEN:-}
+      NUXT_CONTROL_SOCKET: /run/pulso/control.sock
       NUXT_PUBLIC_REMOTE_PC_MAC: ${REMOTE_PC_MAC:-}
       NUXT_BACKEND_BASE_URL: http://host.docker.internal:8080
     extra_hosts:
@@ -17,6 +17,8 @@ services:
       - app
     depends_on:
       - backend
+    volumes:
+      - pulso_control:/run/pulso:ro
 
   backend:
     build:
@@ -25,8 +27,11 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_PATH: /data/wol.db
+      PULSO_CONTROL_SOCKET: /run/pulso/control.sock
+      REMOTE_PC_MAC: ${REMOTE_PC_MAC:-}
     volumes:
       - wol_data:/data
+      - pulso_control:/run/pulso
     network_mode: host
     cap_add:
       - NET_RAW
@@ -40,3 +45,4 @@ networks:
 
 volumes:
   wol_data:
+  pulso_control:

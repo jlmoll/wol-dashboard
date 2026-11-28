@@ -1,15 +1,13 @@
 export default defineEventHandler(async (event) => {
-  const { homeLlmBaseUrl } = useRuntimeConfig(event)
   setHeader(event, 'Cache-Control', 'no-store')
-  if (homeLlmBaseUrl) {
-    try {
-      const presence = await $fetch<{ online: boolean }>(new URL('/worker/presence', homeLlmBaseUrl).toString(), {
-        retry: 0,
-        timeout: 2500,
-        redirect: 'error',
-      })
-      if (typeof presence.online === 'boolean') return presence
-    } catch { /* The browser can still use the LAN scan. */ }
-  }
-  return { online: null }
+  const { homeLlmBaseUrl } = useRuntimeConfig(event)
+  const [pc, queue] = await Promise.all([
+    pulsoControl<{ online: boolean | null; linked: boolean; activity: string }>('/presence')
+      .catch(() => ({ online: null, linked: false, activity: '' })),
+    homeLlmBaseUrl
+      ? $fetch<{ running: boolean }>(new URL('/queue/status', homeLlmBaseUrl).toString(),
+        { retry: 0, timeout: 1500, redirect: 'error' }).catch(() => null)
+      : null,
+  ])
+  return { ...pc, activity: pc.online ? pc.activity || (queue?.running ? 'Procesando una consulta · Home LLM' : '') : '' }
 })

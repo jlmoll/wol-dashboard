@@ -34,6 +34,7 @@ func main() {
 		os.Exit(1)
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1)
 	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS devices(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,mac TEXT NOT NULL UNIQUE)`); err != nil {
 		l.Error("schema", "error", err)
 		os.Exit(1)
@@ -42,7 +43,17 @@ func main() {
 		l.Error("migrate schema", "error", err)
 		os.Exit(1)
 	}
+	control, err := newController(db, os.Getenv("REMOTE_PC_MAC"))
+	if err != nil {
+		l.Error("control de Pulso", "error", err)
+		os.Exit(1)
+	}
+	if err := listenControl(os.Getenv("PULSO_CONTROL_SOCKET"), control.local(), l); err != nil {
+		l.Error("socket de Pulso", "error", err)
+		os.Exit(1)
+	}
 	m := http.NewServeMux()
+	m.HandleFunc("POST /api/agent/{action}", control.agent)
 	m.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { write(w, 200, map[string]string{"status": "ok"}) })
 	m.HandleFunc("GET /api/devices", func(w http.ResponseWriter, r *http.Request) { list(w, db) })
 	m.HandleFunc("GET /api/discover", func(w http.ResponseWriter, r *http.Request) { discover(w) })

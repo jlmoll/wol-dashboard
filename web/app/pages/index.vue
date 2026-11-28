@@ -9,6 +9,10 @@ const discovered = ref<Found[]>([])
 const loading = ref(true)
 const scanning = ref(false)
 const workerOnline = ref<boolean | null>(null)
+const linked = ref(false)
+const activity = ref('')
+const pairingCode = ref('')
+const pairingBusy = ref(false)
 const checkingPc = ref(true)
 const powerEffect = ref<'shutdown' | 'timer' | null>(null)
 const soundEnabled = ref(false)
@@ -147,8 +151,15 @@ async function refreshPresence() {
     if (id !== undefined) {
         const previous = workerOnline.value
         try {
-            workerOnline.value = (await $fetch<{ online: boolean | null }>('/api/presence', { timeout: 3500, retry: 0 })).online
-        } catch { workerOnline.value = null }
+            const presence = await $fetch<{ online: boolean | null; linked: boolean; activity: string }>('/api/presence', { timeout: 6500, retry: 0 })
+            workerOnline.value = presence.online
+            linked.value = presence.linked
+            activity.value = presence.activity
+            if (presence.online) pairingCode.value = ''
+        } catch {
+            workerOnline.value = null
+            activity.value = ''
+        }
         if (workerOnline.value !== true && (previous === true || Date.now() - lastScanAt >= 20000)) {
             if (previous === true && states.value[id] === 'online') {
                 states.value[id] = 'unknown'
@@ -227,6 +238,17 @@ async function remove(device: Device) {
 function useFound(item: Found) {
     form.mac = item.mac
     adding.value = true
+}
+
+async function pairPC() {
+    pairingBusy.value = true
+    error.value = ''
+    try {
+        pairingCode.value = (await $fetch<{ code: string }>('/api/pair', {
+            method: 'POST', headers: powerHeaders, retry: 0,
+        })).code
+    } catch (cause) { error.value = message(cause, 'No se pudo iniciar la vinculación.') }
+    finally { pairingBusy.value = false }
 }
 
 async function openPower(device: Device, mode: Mode) {
@@ -315,6 +337,7 @@ onUnmounted(() => {
                 <div class="machine-copy">
                     <h1>{{ remote.name }}</h1>
                     <p :key="remoteStatus" class="state-word">{{ stateWord }}</p>
+                    <p v-if="activity" class="activity" role="status">{{ activity }}</p>
                 </div>
                 <div class="art" aria-hidden="true">
                     <span class="orbit outer" /><span class="orbit inner" /><span class="orbit cross" />
@@ -377,6 +400,9 @@ onUnmounted(() => {
             <details v-if="remote" class="management">
                 <summary>Gestionar {{ remote.name }}</summary>
                 <button class="quiet" @click="remove(remote)">Quitar de Pulso</button>
+                <button v-if="!workerOnline" class="outline" :disabled="pairingBusy" @click="pairPC">{{ linked ? 'Volver a vincular PC' : 'Vincular PC' }}</button>
+                <p v-if="pairingCode">Código válido durante diez minutos. Introdúcelo en el daemon de Pulso.</p>
+                <input v-if="pairingCode" aria-label="Código de vinculación" :value="pairingCode" readonly @focus="($event.target as HTMLInputElement).select()">
             </details>
         </section>
 
@@ -384,7 +410,7 @@ onUnmounted(() => {
             <form v-if="power" class="sheet" @submit.prevent="sendPower">
                 <div class="sheet-handle" aria-hidden="true" />
                 <h2 id="power-title" tabindex="-1" autofocus>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Programar apagado' }}</h2>
-                <p>{{ power.device.name }} · {{ power.mode === 'immediate' ? 'Windows recibirá la orden en cuanto el daemon la recoja.' : 'Windows esperará 10 minutos de inactividad y a que termine la cola.' }}</p>
+                <p>{{ power.device.name }} · {{ power.mode === 'immediate' ? 'Windows recibirá la orden en cuanto el daemon la recoja.' : 'Windows esperará 10 minutos de inactividad.' }}</p>
                 <p v-if="powerError" class="inline-error" role="alert">{{ powerError }}</p>
                 <div class="sheet-actions">
                     <button type="button" class="outline" :disabled="sending" @click="closePower">Cancelar</button>
