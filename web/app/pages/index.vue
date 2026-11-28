@@ -180,13 +180,13 @@ async function wake(device: Device) {
     error.value = ''
     notice.value = ''
     try { await $fetch('/api/devices/' + device.id + '/wake', { method: 'POST', retry: 0 }) }
-    catch (cause) {
+    catch {
         states.value[device.id] = previous
-        error.value = message(cause, 'No se pudo enviar Wake-on-LAN.')
+        error.value = 'No se pudo enviar la señal de encendido.'
         return
     }
 
-    notice.value = 'Wake-on-LAN enviado a ' + device.name + '.'
+    notice.value = 'Señal de encendido enviada a ' + device.name + '.'
     for (let attempt = 0; active && attempt < 15; attempt++) {
         await pause(5000)
         if (!active) return
@@ -204,7 +204,7 @@ async function wake(device: Device) {
         } catch { /* Keep waiting while the PC boots. */ }
     }
     states.value[device.id] = 'unknown'
-    notice.value = 'Se envió Wake-on-LAN, pero no se pudo confirmar que ' + device.name + ' arrancara.'
+    notice.value = 'Enviamos la señal, pero no pudimos confirmar que ' + device.name + ' arrancara.'
 }
 
 async function add() {
@@ -354,7 +354,7 @@ onUnmounted(() => {
             <div class="controls">
                 <button v-if="showWake(remote)" class="command command-wake" :disabled="remoteStatus === 'starting'" @click="wake(remote)">
                     <span class="command-icon" aria-hidden="true">⏻</span>
-                    <span><strong>{{ remoteStatus === 'starting' ? 'Arrancando…' : 'Encender' }}</strong><small>Wake-on-LAN</small></span>
+                    <span><strong>{{ remoteStatus === 'starting' ? 'Arrancando…' : 'Encender' }}</strong><small>Despiértalo a distancia</small></span>
                     <span class="arrow" aria-hidden="true">↗</span>
                 </button>
                 <button v-if="remoteStatus === 'online'" class="command command-timer" :disabled="!workerOnline" @click="openPower(remote, 'idle')">
@@ -398,7 +398,7 @@ onUnmounted(() => {
                     <button class="quiet remove" :aria-label="'Quitar ' + device.name" @click="remove(device)">×</button>
                 </div>
             </div>
-            <p v-if="!loading && !others.length" class="empty">{{ remote ? 'Puedes añadir otros equipos para encenderlos por Wake-on-LAN.' : 'Añade un equipo por su MAC o búscalo en la red local.' }}</p>
+            <p v-if="!loading && !others.length" class="empty">{{ remote ? 'Añade otros equipos para despertarlos desde aquí.' : 'Añade un equipo por su MAC o búscalo en la red local.' }}</p>
             <details v-if="remote" class="management">
                 <summary>Gestionar {{ remote.name }}</summary>
                 <button class="quiet" @click="remove(remote)">Quitar de Pulso</button>
