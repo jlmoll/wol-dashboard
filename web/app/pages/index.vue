@@ -20,11 +20,8 @@ const error = ref('')
 const form = reactive({ name: '', mac: '' })
 const power = ref<{ device: Device; mode: Mode } | null>(null)
 const powerDialog = ref<HTMLDialogElement>()
-const token = ref('')
 const sending = ref(false)
 const powerError = ref('')
-const remembered = ref(false)
-const checkingSession = ref(false)
 const powerHeaders = { 'x-pulso-request': '1' }
 const remoteMac = useRuntimeConfig().public.remotePcMac
 const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
@@ -232,29 +229,10 @@ function useFound(item: Found) {
     adding.value = true
 }
 
-async function refreshPowerSession() {
-    checkingSession.value = true
-    try { remembered.value = (await $fetch<{ remembered: boolean }>('/api/power/session')).remembered }
-    catch { remembered.value = false }
-    finally { checkingSession.value = false }
-}
-
-async function forgetPowerToken() {
-    checkingSession.value = true
-    powerError.value = ''
-    try {
-        await $fetch('/api/power/session', { method: 'DELETE', headers: powerHeaders })
-        remembered.value = false
-    } catch (cause) { powerError.value = message(cause, 'No se pudo olvidar el token.') }
-    finally { checkingSession.value = false }
-}
-
 async function openPower(device: Device, mode: Mode) {
     if (workerOnline.value !== true) return
     power.value = { device, mode }
-    token.value = ''
     powerError.value = ''
-    void refreshPowerSession()
     await nextTick()
     powerDialog.value?.showModal()
 }
@@ -266,23 +244,21 @@ function closePower() {
 
 function clearPower() {
     power.value = null
-    token.value = ''
     powerError.value = ''
 }
 
 async function sendPower() {
-    if (!power.value || sending.value || checkingSession.value || (!remembered.value && !token.value.trim())) return
+    if (!power.value || sending.value) return
     prepareSound()
     const { device, mode } = power.value
     sending.value = true
     powerError.value = ''
     try {
-        const order = await $fetch<{ mode: string; delay_ms: number; remembered: boolean }>('/api/power', {
+        const order = await $fetch<{ mode: string; delay_ms: number }>('/api/power', {
             method: 'POST', retry: 0,
-            headers: remembered.value ? powerHeaders : { ...powerHeaders, Authorization: 'Bearer ' + token.value.trim() },
+            headers: powerHeaders,
             body: { mac: device.mac, mode },
         })
-        remembered.value = order.remembered
         notice.value = order.mode === 'immediate'
             ? 'Orden de apagado aceptada para ' + device.name + '.'
             : order.mode === 'idle'
@@ -296,10 +272,9 @@ async function sendPower() {
         }
         powerDialog.value?.close()
     } catch (cause) {
-        if ((cause as { statusCode?: number }).statusCode === 401) remembered.value = false
         powerError.value = message(cause, 'No se pudo enviar la orden de apagado.')
     }
-    finally { token.value = ''; sending.value = false }
+    finally { sending.value = false }
 }
 
 onMounted(async () => {
@@ -410,16 +385,10 @@ onUnmounted(() => {
                 <div class="sheet-handle" aria-hidden="true" />
                 <h2 id="power-title" tabindex="-1" autofocus>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Programar apagado' }}</h2>
                 <p>{{ power.device.name }} · {{ power.mode === 'immediate' ? 'Windows recibirá la orden en cuanto el daemon la recoja.' : 'Windows esperará 10 minutos de inactividad y a que termine la cola.' }}</p>
-                <p v-if="checkingSession" role="status">Comprobando el token guardado…</p>
-                <div v-else-if="remembered" class="remembered">
-                    <span>✓ Token recordado</span>
-                    <button type="button" class="quiet" :disabled="sending" @click="forgetPowerToken">Olvidar</button>
-                </div>
-                <label v-else>Token de apagado<input v-model="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
                 <p v-if="powerError" class="inline-error" role="alert">{{ powerError }}</p>
                 <div class="sheet-actions">
                     <button type="button" class="outline" :disabled="sending" @click="closePower">Cancelar</button>
-                    <button class="confirm" :class="{ destructive: power.mode === 'immediate' }" :disabled="sending || checkingSession || (!remembered && !token.trim())">{{ sending ? 'Enviando…' : power.mode === 'immediate' ? 'Confirmar apagado' : 'Activar temporizador' }}</button>
+                    <button class="confirm" :class="{ destructive: power.mode === 'immediate' }" :disabled="sending">{{ sending ? 'Enviando…' : power.mode === 'immediate' ? 'Confirmar apagado' : 'Activar temporizador' }}</button>
                 </div>
             </form>
         </dialog>
@@ -665,6 +634,5 @@ input{width:100%;min-height:47px;padding:10px 12px;border:1px solid #49574a;bord
 .machine[data-status="offline"] .state-word { color:#ffbb9a; text-shadow:0 0 27px #f38b5d3d; }
 .machine[data-status="offline"] .orbit.outer { border-color:#a2907847; }
 .machine[data-status="starting"] .state-word { color:#ffe198; }
-.remembered { display:flex;align-items:center;justify-content:space-between;gap:10px;color:#e3f6ce;font-size:.89rem; }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 </style>

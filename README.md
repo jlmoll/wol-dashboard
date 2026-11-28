@@ -17,4 +17,4 @@ La aplicación es web y no incluye cliente móvil.
 
 ## Apagado remoto
 
-Configura `HOME_LLM_BASE_URL` con el origen de la API Home LLM y `REMOTE_PC_MAC` con la MAC Ethernet del PC que ejecuta el daemon. En producción, el Compose de infraestructura ya configura la URL interna de la API. Pulso muestra los botones en la tarjeta de esa MAC. En cada confirmación se solicita el `shutdownToken`, que se valida en Home LLM. Para apagar Windows, el daemon debe tener `allowShutdown: true`.
+Configura `HOME_LLM_BASE_URL` con el origen de la API Home LLM y `REMOTE_PC_MAC` con la MAC Ethernet del PC que ejecuta el daemon. En producción, el Compose de infraestructura ya configura la URL interna de la API. Pulso muestra los botones en la tarjeta de esa MAC. En producción, Pulso envía las órdenes por un socket local compartido con Home LLM. En un Compose local, usa `HOME_LLM_SHUTDOWN_TOKEN` en el archivo `.env` privado. Los dispositivos con acceso al panel pueden enviar órdenes de apagado. Para apagar Windows, el daemon debe tener `allowShutdown: true`.

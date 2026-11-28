@@ -7,6 +7,7 @@ services:
     environment:
       NUXT_PUBLIC_API_BASE_URL: /api
       NUXT_HOME_LLM_BASE_URL: ${HOME_LLM_BASE_URL:-}
+      NUXT_HOME_LLM_SHUTDOWN_TOKEN: ${HOME_LLM_SHUTDOWN_TOKEN:-}
       NUXT_PUBLIC_REMOTE_PC_MAC: ${REMOTE_PC_MAC:-}
       NUXT_BACKEND_BASE_URL: http://host.docker.internal:8080
     extra_hosts:
@@ -16,8 +17,6 @@ services:
       - app
     depends_on:
       - backend
-    volumes:
-      - power_sessions:/app/data/power-sessions
 
   backend:
     build:
@@ -41,4 +40,3 @@ networks:
 
 volumes:
   wol_data:
-  power_sessions:
