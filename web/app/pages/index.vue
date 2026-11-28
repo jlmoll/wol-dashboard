@@ -1,279 +1,367 @@
 <script setup lang="ts">
 type Device = { id: number; name: string; mac: string }
-const devices = ref<Device[]>([]), loading = ref(true), error = ref(''), showForm = ref(false)
-const discovered = ref<{ ip: string; mac: string; vendor: string }[]>([]), discovering = ref(false)
-const states = ref<Record<number, 'unknown' | 'starting' | 'online' | 'offline'>>({})
+type Found = { ip: string; mac: string; vendor: string }
+type Mode = 'idle' | 'immediate'
+type Status = 'unknown' | 'online' | 'offline' | 'starting'
+const devices = ref<Device[]>([])
+const states = ref<Record<number, Status>>({})
+const discovered = ref<Found[]>([])
+const loading = ref(true)
+const scanning = ref(false)
+const showDiscovery = ref(false)
+const adding = ref(false)
+const saving = ref(false)
+const notice = ref('')
+const error = ref('')
 const form = reactive({ name: '', mac: '' })
-const remotePcMac = useRuntimeConfig().public.remotePcMac
-const power = ref<{ device: Device; mode: 'immediate' | 'idle' } | null>(null)
-const powerToken = ref('')
-const sendingPower = ref(false)
-const feedback = ref('')
-useHead({ title: 'Pulso · Control remoto' })
+const power = ref<{ device: Device; mode: Mode } | null>(null)
+const powerDialog = ref<HTMLDialogElement>()
+const token = ref('')
+const sending = ref(false)
+const powerError = ref('')
+const remoteMac = useRuntimeConfig().public.remotePcMac
+const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
+const remote = computed(() => devices.value.find(device => remoteMac && normalize(device.mac) === normalize(remoteMac)))
+const others = computed(() => devices.value.filter(device => device.id !== remote.value?.id))
+const statusLabels = { unknown: 'Sin comprobar', online: 'En línea', offline: 'Sin respuesta', starting: 'Arrancando' }
+const remoteStatus = computed(() => remote.value ? states.value[remote.value.id] ?? 'unknown' : 'unknown')
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+let active = true
+let currentScan: Promise<Found[]> | undefined
+useHead({ title: 'Pulso · Control remoto', meta: [{ name: 'theme-color', content: '#101315' }] })
 
-function supportsShutdown(mac: string) {
-    const normalize = (value: string) => value.replaceAll('-', ':').toLowerCase()
-    return !!remotePcMac && normalize(mac) === normalize(remotePcMac)
+function message(cause: unknown, fallback: string) {
+    const data = (cause as { data?: { error?: string; statusMessage?: string } } | null)?.data
+    return data?.error ?? data?.statusMessage ?? fallback
 }
 
-function openPower(device: Device, mode: 'immediate' | 'idle') {
-    power.value = { device, mode }
-    powerToken.value = ''
-    feedback.value = ''
-    error.value = ''
+async function load() {
+    loading.value = true
+    try { devices.value = await $fetch<Device[]>('/api/devices') }
+    catch { error.value = 'No se pudo cargar la lista de equipos.' }
+    finally { loading.value = false }
 }
 
-async function sendPower() {
-    if (!power.value || sendingPower.value) return
-    const { device, mode } = power.value
-    sendingPower.value = true
-    error.value = ''
-    try {
-        await $fetch('/api/power', {
-            method: 'POST',
-            headers: { Authorization: `Bearer ${powerToken.value.trim()}` },
-            body: { mac: device.mac, mode },
-        })
-        feedback.value = mode === 'immediate'
-            ? `Orden de apagado enviada a ${device.name}.`
-            : `Apagado programado para ${device.name} tras 10 minutos de inactividad.`
-        power.value = null
-    } catch (cause: unknown) {
-        error.value = (cause as { data?: { statusMessage?: string } }).data?.statusMessage
-            ?? 'No se pudo enviar la orden de apagado.'
-    } finally {
-        powerToken.value = ''
-        sendingPower.value = false
+function scan() {
+    if (!currentScan) {
+        currentScan = $fetch<Found[]>('/api/discover', { timeout: 12000, retry: 0 }).then(found => {
+            const seen = new Set(found.map(item => normalize(item.mac)))
+            for (const device of devices.value) {
+                const online = seen.has(normalize(device.mac))
+                if (online || states.value[device.id] !== 'starting') {
+                    states.value[device.id] = online ? 'online' : 'offline'
+                }
+            }
+            return found
+        }).finally(() => { currentScan = undefined })
     }
+    return currentScan
 }
-async function load() { loading.value = true; try { devices.value = await $fetch<Device[]>('/api/devices') } catch { error.value = 'No se pudo conectar con la API.' } finally { loading.value = false } }
-async function wake(id: number) {
-    states.value[id] = 'starting'
+
+async function inspect(discovery = false) {
+    if (scanning.value) return
+    scanning.value = true
+    error.value = ''
     try {
-        await $fetch(`/api/devices/${id}/wake`, { method: 'POST' })
-        const device = devices.value.find(item => item.id === id)
-        if (!device) return
-        for (let attempt = 0; attempt < 30; attempt++) {
-            await new Promise(resolve => setTimeout(resolve, 3000))
-            const found = await $fetch<{ mac: string }[]>('/api/discover')
-            if (found.some(item => item.mac.toLowerCase() === device.mac.toLowerCase())) {
-                states.value[id] = 'online'
+        const found = await scan()
+        if (discovery) {
+            discovered.value = found
+            showDiscovery.value = true
+        }
+    } catch { error.value = 'No se pudo comprobar la red local.' }
+    finally { scanning.value = false }
+}
+
+async function wake(device: Device) {
+    if (states.value[device.id] === 'starting') return
+    const previous = states.value[device.id] ?? 'unknown'
+    states.value[device.id] = 'starting'
+    error.value = ''
+    notice.value = ''
+    try { await $fetch('/api/devices/' + device.id + '/wake', { method: 'POST', retry: 0 }) }
+    catch (cause) {
+        states.value[device.id] = previous
+        error.value = message(cause, 'No se pudo enviar Wake-on-LAN.')
+        return
+    }
+
+    notice.value = 'Wake-on-LAN enviado a ' + device.name + '.'
+    for (let attempt = 0; active && attempt < 15; attempt++) {
+        await pause(5000)
+        if (!active) return
+        try {
+            const found = await scan()
+            if (found.some(item => normalize(item.mac) === normalize(device.mac))) {
+                notice.value = device.name + ' ya responde en la red.'
                 return
             }
-        }
-        states.value[id] = 'offline'
-    } catch (cause: any) {
-        states.value[id] = 'offline'
-        error.value = cause?.data?.error ?? 'No se pudo enviar Wake-on-LAN.'
+        } catch { /* Keep waiting while the PC boots. */ }
     }
+    states.value[device.id] = 'unknown'
+    notice.value = 'Se envió Wake-on-LAN, pero no se pudo confirmar que ' + device.name + ' arrancara.'
 }
+
 async function add() {
+    if (saving.value) return
+    saving.value = true
     error.value = ''
     try {
         await $fetch('/api/devices', { method: 'POST', body: form })
         Object.assign(form, { name: '', mac: '' })
-        showForm.value = false
+        adding.value = false
         await load()
-    } catch (cause: any) {
-        console.error('Error guardando dispositivo', cause)
-        error.value = cause?.data?.error ?? cause?.statusMessage ?? cause?.message ?? 'No se pudo guardar el dispositivo.'
-    }
+    } catch (cause) { error.value = message(cause, 'No se pudo guardar el equipo.') }
+    finally { saving.value = false }
 }
-async function remove(id: number) { if (confirm('¿Eliminar este dispositivo?')) { await $fetch(`/api/devices/${id}`, { method: 'DELETE' }); await load() } }
-async function discover() { discovering.value = true; error.value = ''; try { discovered.value = await $fetch('/api/discover') } catch (cause: any) { error.value = cause?.data?.error ?? 'No se pudo descubrir la red.' } finally { discovering.value = false } }
-function useDiscovered(item: { mac: string }) { form.mac = item.mac; showForm.value = true }
-onMounted(load)
+
+async function remove(device: Device) {
+    if (!confirm('¿Quitar ' + device.name + ' de Pulso?')) return
+    error.value = ''
+    try { await $fetch('/api/devices/' + device.id, { method: 'DELETE' }); await load() }
+    catch (cause) { error.value = message(cause, 'No se pudo quitar el equipo.') }
+}
+
+function useFound(item: Found) {
+    form.mac = item.mac
+    adding.value = true
+}
+
+async function openPower(device: Device, mode: Mode) {
+    power.value = { device, mode }
+    token.value = ''
+    powerError.value = ''
+    await nextTick()
+    powerDialog.value?.showModal()
+}
+
+function closePower() {
+    if (sending.value) return
+    powerDialog.value?.close()
+}
+
+function clearPower() {
+    power.value = null
+    token.value = ''
+    powerError.value = ''
+}
+
+async function sendPower() {
+    if (!power.value || sending.value || !token.value.trim()) return
+    const { device, mode } = power.value
+    sending.value = true
+    powerError.value = ''
+    try {
+        const order = await $fetch<{ mode: string; delay_ms: number }>('/api/power', {
+            method: 'POST', retry: 0,
+            headers: { Authorization: 'Bearer ' + token.value.trim() },
+            body: { mac: device.mac, mode },
+        })
+        notice.value = order.mode === 'immediate'
+            ? 'Orden de apagado aceptada para ' + device.name + '.'
+            : order.mode === 'idle'
+                ? 'Temporizador aceptado para ' + device.name + ' · ' + Math.round(order.delay_ms / 60000) + ' min.'
+                : 'Ya hay una orden de apagado pendiente para ' + device.name + '.'
+        powerDialog.value?.close()
+    } catch (cause) { powerError.value = message(cause, 'No se pudo enviar la orden de apagado.') }
+    finally { token.value = ''; sending.value = false }
+}
+
+onMounted(async () => { await load(); if (devices.value.length) await inspect() })
+onUnmounted(() => { active = false })
 </script>
+
 <template>
-    <main class="page">
-        <header>
-            <div>
-                <h1>Pulso<span class="brand-dot">.</span></h1>
-                <p class="muted">Control remoto de tus equipos</p>
-            </div><div class="header-actions"><button class="secondary" :disabled="discovering" @click="discover">{{ discovering ? 'Buscando…' : '⌕ Descubrir' }}</button><button class="primary" @click="showForm = !showForm">＋ Añadir</button></div>
+    <main class="shell">
+        <header class="masthead">
+            <a class="brand" href="/" aria-label="Pulso, inicio"><span class="brand-mark" aria-hidden="true"><i /><i /><i /></span>Pulso<span class="brand-point">.</span></a>
+            <button class="quiet scan" :disabled="scanning" @click="inspect()"><span class="refresh" aria-hidden="true">↻</span>{{ scanning ? 'Comprobando' : 'Comprobar red' }}</button>
         </header>
-        <form v-if="showForm" class="form card" @submit.prevent="add"><input v-model="form.name" placeholder="Nombre"
-                required><input v-model="form.mac" placeholder="AA:BB:CC:DD:EE:FF"
-                    pattern="^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$"
-                title="Formato esperado: AA:BB:CC:DD:EE:FF" required><button class="primary">Guardar</button></form>
-        <p v-if="error" class="error" role="alert">{{ error }}</p>
-        <p v-if="feedback" class="feedback" role="status">{{ feedback }}</p>
-        <form v-if="power" class="form card power-form" @submit.prevent="sendPower">
-            <div>
-                <h2>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Apagar tras 10 min de inactividad' }}</h2>
-                <p class="muted">{{ power.device.name }}</p>
-            </div>
-            <label>Token de apagado <input v-model="powerToken" type="password" autocomplete="off" required></label>
-            <button class="danger" :disabled="sendingPower">{{ sendingPower ? 'Enviando…' : 'Confirmar apagado' }}</button>
-            <button type="button" class="secondary" :disabled="sendingPower" @click="power = null; powerToken = ''">Cancelar</button>
-        </form>
-        <section v-if="discovered.length" class="discovery card"><h2>Dispositivos encontrados</h2><div v-for="item in discovered" :key="item.mac" class="found"><span><strong>{{ item.ip }}</strong> · {{ item.mac }}<small>{{ item.vendor }}</small></span><button class="secondary" @click="useDiscovered(item)">Usar MAC</button></div></section>
-        <section class="grid">
-            <article v-for="device in devices" :key="device.id" class="card device">
-                <div class="status" :class="states[device.id]"><span />{{ states[device.id] === 'starting' ? 'Iniciando…' : states[device.id] === 'online' ? 'Online' : states[device.id] === 'offline' ? 'No responde' : 'Registrado' }}</div>
-                <h2>{{ device.name }}</h2>
-                <p class="muted">{{ device.mac }}</p>
-                <div class="actions"><button class="wake" @click="wake(device.id)">⚡ Despertar</button><button
-                        class="delete" aria-label="Eliminar dispositivo" @click="remove(device.id)">×</button></div>
-                <div v-if="supportsShutdown(device.mac)" class="power-actions">
-                    <button class="danger" @click="openPower(device, 'immediate')">Apagar ahora</button>
-                    <button class="secondary" @click="openPower(device, 'idle')">En 10 min de inactividad</button>
+
+        <p v-if="error" class="banner error" role="alert">{{ error }}</p>
+        <p v-if="notice" class="banner" role="status">{{ notice }}</p>
+        <p v-if="loading && !devices.length" class="banner" role="status">Cargando equipos…</p>
+
+        <section v-if="remote" class="console" aria-label="Control remoto principal">
+            <div class="machine" :data-status="remoteStatus">
+                <div class="machine-bar">
+                    <span class="status" :class="remoteStatus" role="status"><i />{{ statusLabels[remoteStatus] }}</span>
+                    <span class="machine-mac">{{ remote.mac }}</span>
                 </div>
-            </article>
-            <div v-if="!loading && !devices.length" class="empty card">Añade tu primer dispositivo.</div>
+                <div class="machine-copy">
+                    <h1>{{ remote.name }}</h1>
+                    <p>Control remoto</p>
+                </div>
+                <div class="art" aria-hidden="true">
+                    <span class="orbit outer" /><span class="orbit inner" /><span class="orbit cross" />
+                    <div class="tower">
+                        <span class="tower-top" /><span class="tower-side" />
+                        <span class="tower-face"><i class="indicator" /><b class="fan" /><b class="fan" /><b class="fan" /><i class="vent" /></span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="controls">
+                <button class="command command-wake" :disabled="remoteStatus === 'starting'" @click="wake(remote)">
+                    <span class="command-icon" aria-hidden="true">⏻</span>
+                    <span><strong>{{ remoteStatus === 'starting' ? 'Arrancando…' : 'Encender' }}</strong><small>Wake-on-LAN</small></span>
+                    <span class="arrow" aria-hidden="true">↗</span>
+                </button>
+                <button class="command command-timer" @click="openPower(remote, 'idle')">
+                    <span class="command-icon clock" aria-hidden="true" />
+                    <span><strong>Programar apagado</strong><small>Tras 10 min de inactividad</small></span>
+                    <span class="arrow" aria-hidden="true">›</span>
+                </button>
+                <button class="command command-stop" @click="openPower(remote, 'immediate')">
+                    <span class="command-icon stop" aria-hidden="true" />
+                    <span><strong>Apagar ahora</strong><small>Requiere confirmación</small></span>
+                    <span class="arrow" aria-hidden="true">›</span>
+                </button>
+            </div>
         </section>
+
+        <section class="inventory" aria-labelledby="inventory-title">
+            <div class="section-header">
+                <h2 id="inventory-title">{{ remote ? 'Otros equipos' : 'Equipos' }}</h2>
+                <div class="tools">
+                    <button class="quiet" :disabled="scanning" @click="inspect(true)">Descubrir</button>
+                    <button class="outline" :aria-expanded="adding" @click="adding = !adding">{{ adding ? 'Cerrar' : '+ Añadir' }}</button>
+                </div>
+            </div>
+            <form v-if="adding" class="add-form" @submit.prevent="add">
+                <label>Nombre<input v-model="form.name" placeholder="Mi equipo" required></label>
+                <label>Dirección MAC<input v-model="form.mac" placeholder="AA:BB:CC:DD:EE:FF" pattern="^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$" required></label>
+                <button class="outline" :disabled="saving">{{ saving ? 'Guardando…' : 'Guardar equipo' }}</button>
+            </form>
+            <div v-if="showDiscovery" class="discovery">
+                <div class="section-header"><h3>Equipos encontrados</h3><button class="quiet" @click="showDiscovery = false">Cerrar</button></div>
+                <p v-if="!discovered.length" class="empty">Ningún equipo ha respondido en la red local.</p>
+                <div v-for="item in discovered" :key="item.mac" class="row">
+                    <div><strong>{{ item.ip }}</strong><small>{{ item.mac }}<template v-if="item.vendor"> · {{ item.vendor }}</template></small></div>
+                    <button class="outline" @click="useFound(item)">Usar MAC</button>
+                </div>
+            </div>
+            <div v-for="device in others" :key="device.id" class="row device">
+                <div><strong>{{ device.name }}</strong><small>{{ device.mac }} · {{ statusLabels[states[device.id] ?? 'unknown'] }}</small></div>
+                <div class="tools">
+                    <button class="outline" :disabled="states[device.id] === 'starting'" @click="wake(device)">{{ states[device.id] === 'starting' ? 'Arrancando…' : 'Encender' }}</button>
+                    <button class="quiet remove" :aria-label="'Quitar ' + device.name" @click="remove(device)">×</button>
+                </div>
+            </div>
+            <p v-if="!loading && !others.length" class="empty">{{ remote ? 'Puedes añadir otros equipos para encenderlos por Wake-on-LAN.' : 'Añade un equipo por su MAC o búscalo en la red local.' }}</p>
+            <details v-if="remote" class="management">
+                <summary>Gestionar {{ remote.name }}</summary>
+                <button class="quiet" @click="remove(remote)">Quitar de Pulso</button>
+            </details>
+        </section>
+
+        <dialog ref="powerDialog" class="power-sheet" aria-labelledby="power-title" @close="clearPower" @cancel="sending && $event.preventDefault()">
+            <form v-if="power" class="sheet" @submit.prevent="sendPower">
+                <div class="sheet-handle" aria-hidden="true" />
+                <h2 id="power-title" tabindex="-1" autofocus>{{ power.mode === 'immediate' ? 'Apagar ahora' : 'Programar apagado' }}</h2>
+                <p>{{ power.device.name }} · {{ power.mode === 'immediate' ? 'Windows recibirá la orden en cuanto el daemon la recoja.' : 'Windows esperará 10 minutos de inactividad y a que termine la cola.' }}</p>
+                <label>Token de apagado<input v-model="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+                <p v-if="powerError" class="inline-error" role="alert">{{ powerError }}</p>
+                <div class="sheet-actions">
+                    <button type="button" class="outline" :disabled="sending" @click="closePower">Cancelar</button>
+                    <button class="confirm" :class="{ destructive: power.mode === 'immediate' }" :disabled="sending || !token.trim()">{{ sending ? 'Enviando…' : power.mode === 'immediate' ? 'Confirmar apagado' : 'Activar temporizador' }}</button>
+                </div>
+            </form>
+        </dialog>
     </main>
 </template>
+
 <style>
-:root {
-    font-family: system-ui, sans-serif;
-    color: #e8edf5;
-    background: #0b1020
+:root{color-scheme:dark;--base:#101315;--panel:#181c1f;--stroke:#353d3d;--muted:#aab5b0;--ink:#f1f5eb;--lime:#dbfc78;--red:#ffb5b4;font-family:"Segoe UI",system-ui,sans-serif;background:var(--base);color:var(--ink)}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;min-width:290px;background:radial-gradient(ellipse at 90% -10%,#293421 0%,transparent 42%),var(--base)}
+button,input{font:inherit}
+button{cursor:pointer;min-height:44px}
+button:disabled{cursor:default;opacity:.56}
+:focus-visible{outline:2px solid var(--lime);outline-offset:4px}
+.shell{width:min(100%,74rem);margin:auto;padding:0 16px 56px}
+.masthead{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:76px}
+.brand{font-size:1.72rem;line-height:1;font-weight:850;letter-spacing:-.085em;text-decoration:none;display:flex;align-items:center;color:var(--ink)}
+.brand-point{color:var(--lime)}
+.brand-mark{width:35px;height:35px;display:flex;align-items:center;justify-content:center;gap:3px;margin-right:10px;background:var(--lime);border-radius:10px;transform:rotate(-7deg)}
+.brand-mark i{display:block;width:3px;height:11px;background:#273218;border-radius:2px}
+.brand-mark i:nth-child(2){height:19px}.brand-mark i:nth-child(3){height:7px}
+.quiet,.outline{border:1px solid transparent;border-radius:10px;background:transparent;color:var(--muted);padding:0 10px;font-size:.83rem;font-weight:650;white-space:nowrap}
+.outline{border-color:var(--stroke);color:var(--ink)}
+.quiet:hover,.outline:hover{color:var(--ink);background:#242b2b}
+.scan{padding:0 0 0 8px}.refresh{font-size:1.28rem;vertical-align:-.1em;margin-right:5px}
+.console{display:grid;gap:8px}
+.machine{isolation:isolate;container-type:inline-size;position:relative;min-height:328px;overflow:hidden;border:1px solid #414e38;border-radius:25px;padding:16px 16px 23px;display:flex;flex-direction:column;justify-content:space-between;background:radial-gradient(ellipse at 77% 52%,#374a27 0%,#202b20 43%,#171d18 78%);box-shadow:inset 0 1px 0 #ffffff12}
+.machine::before{content:"";position:absolute;z-index:-2;inset:0;background:linear-gradient(#c5e78d12 1px,transparent 1px),linear-gradient(90deg,#c5e78d12 1px,transparent 1px);background-size:25px 25px;mask-image:linear-gradient(145deg,transparent 4%,black 76%)}
+.machine::after{content:"";position:absolute;inset:0;z-index:-1;background:linear-gradient(0deg,#111812e8,transparent 45%)}
+.machine-bar{display:flex;gap:10px;align-items:center;justify-content:space-between}
+.status,.machine-mac{color:#c4cec0;font-size:.70rem;font-weight:650;white-space:nowrap}
+.status{background:#151c16bc;border:1px solid #71806266;border-radius:999px;padding:7px 10px;display:inline-flex;align-items:center;gap:7px}
+.status i{width:7px;height:7px;background:currentColor;border-radius:50%}.status.online{color:var(--lime)}.status.starting{color:#ffe19b}.status.offline{color:#c6c4ba}
+.machine-mac{font-family:ui-monospace,monospace;letter-spacing:.02em}
+.machine-copy{z-index:2;max-width:100%;text-shadow:0 2px 14px #11180c}
+.machine-copy h1{margin:0;font-size:clamp(2rem,12cqi,5.45rem);line-height:.96;letter-spacing:-.072em;overflow-wrap:anywhere}
+.machine-copy p{margin:10px 0 0;color:#c4d2bb;font-size:.93rem}
+.art{position:absolute;inset:37px 0 29px;pointer-events:none;z-index:-1}
+.orbit{position:absolute;left:62%;top:49%;width:205px;aspect-ratio:1;border:1px solid #bde77942;border-radius:50%;transform:translate(-50%,-50%)}
+.orbit.inner{width:155px;border-style:dashed}.orbit.cross{width:257px;border-color:#bde77922;box-shadow:0 0 40px #b4fb6010 inset}
+.machine[data-status="starting"] .orbit.inner{animation:radar 2s ease-out infinite}
+@keyframes radar{0%{opacity:.95;scale:.8;transform-origin:0 0}100%{opacity:0;scale:1.43;transform-origin:0 0}}
+.tower{position:absolute;left:62%;top:46%;width:75px;height:140px;transform:translate(-50%,-50%) rotate(-9deg);filter:drop-shadow(12px 14px 11px #121b10bd)}
+.tower-face,.tower-side,.tower-top{position:absolute;display:block;border:1px solid #839563}
+.tower-face{inset:0;border-radius:8px 4px 4px 8px;background:linear-gradient(95deg,#33432b,#222d20);display:grid;justify-items:center;align-content:center;gap:6px;box-shadow:inset 4px 0 #d3ff6e18,inset 0 0 12px #b5f97517}
+.tower-top{left:6px;top:-12px;width:73px;height:22px;transform:skewX(-39deg);background:#526540;border-radius:6px}
+.tower-side{left:71px;top:1px;width:21px;height:134px;transform:skewY(-36deg);transform-origin:top left;background:repeating-linear-gradient(0deg,#293921 0 3px,#3e5034 3px 4px);border-radius:4px}
+.fan{display:block;width:29px;aspect-ratio:1;border-radius:50%;border:2px solid #abc86c;background:radial-gradient(circle,#deff88 0 10%,#263723 12% 28%,transparent 31%),conic-gradient(from 40deg,#263422 0 13%,#718b4a 13% 21%,#243721 21% 46%,#718b4a 46% 55%,#233421 55% 79%,#718b4a 79% 88%,#263422 88%);box-shadow:0 0 8px #d6fb7952}
+.indicator{width:5px;height:5px;border-radius:50%;background:#a1b26d;justify-self:end;margin-right:12px}
+.machine[data-status="online"] .indicator,.machine[data-status="starting"] .indicator{background:#dfff81;box-shadow:0 0 8px 2px #dfff81}
+.vent{width:23px;height:3px;border-radius:4px;background:#84946580;margin-top:1px}
+.controls{display:grid;gap:8px}
+.command{width:100%;min-height:69px;display:grid;grid-template-columns:35px minmax(0,1fr) 23px;align-items:center;gap:12px;text-align:left;padding:10px 14px;border-radius:17px;border:1px solid var(--stroke);color:var(--ink);background:var(--panel);transition:transform .18s,background .18s}
+.command:not(:disabled):active{transform:scale(.98)}
+.command strong,.command small{display:block}.command strong{font-size:1.03rem;font-weight:780;letter-spacing:-.02em}.command small{margin-top:3px;font-size:.76rem;color:var(--muted)}
+.command-wake{background:linear-gradient(112deg,#e8ff9c,var(--lime) 62%,#c6ed64);color:#1b2810;border-color:#e8ffad;box-shadow:inset 0 1px 0 #ffffff8c,0 5px 22px #bdf35319}.command-wake small{color:#435729}.command-wake:hover{background:#edffa9}
+.command-timer:hover{background:#252e27}.command-stop:hover{background:#322325}
+.command-stop strong,.command-stop .arrow{color:var(--red)}
+.command-icon{width:32px;height:32px;display:grid;place-items:center;border-radius:8px;background:#0002;font-size:1.34rem;position:relative}
+.clock::before{content:"";width:17px;height:17px;border:1.75px solid #d9e6d4;border-radius:50%}
+.clock::after{content:"";position:absolute;width:5px;height:6px;left:15px;top:10px;border-left:1.5px solid #d9e6d4;border-bottom:1.5px solid #d9e6d4}
+.stop::before{content:"";width:13px;height:13px;border:2px solid var(--red);border-radius:3px}
+.arrow{text-align:center;font-size:1.35rem}
+.inventory{margin-top:30px}.section-header{display:flex;align-items:center;justify-content:space-between;gap:7px;flex-wrap:wrap}
+h2,h3{margin:0;letter-spacing:-.055em}.inventory h2{font-size:1.37rem}.inventory h3{font-size:1rem}
+.tools{display:flex;gap:4px;align-items:center}
+.empty{color:var(--muted);font-size:.86rem;margin:9px 0 0;padding:14px 0;border-top:1px solid var(--stroke)}
+.add-form,.discovery{margin-top:10px;padding:14px;border:1px solid var(--stroke);border-radius:14px;background:var(--panel)}
+.add-form{display:grid;gap:10px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:11px 0;border-top:1px solid var(--stroke)}
+.device{margin-top:8px}.row strong,.row small{display:block;overflow-wrap:anywhere}.row small{margin-top:4px;color:var(--muted);font-size:.72rem}
+.remove{font-size:1.4rem;min-width:44px}
+.management{color:var(--muted);font-size:.8rem;margin-top:13px}
+.management summary{display:list-item;cursor:pointer;width:fit-content;padding:9px 0}
+.management button{margin-top:4px;color:var(--red)}
+label{display:grid;gap:7px;font-size:.83rem;font-weight:650}
+input{width:100%;min-height:47px;padding:10px 12px;border:1px solid #49574a;border-radius:10px;color:var(--ink);background:#101612;font-size:1rem}
+.banner{margin:0 0 12px;padding:11px 14px;border:1px solid #45573c;border-radius:11px;background:#222d20;color:#e0f1cf;font-size:.88rem}
+.error,.inline-error{color:var(--red)}.error{border-color:#784849;background:#352327}
+.power-sheet{position:fixed;inset:auto 0 0;width:min(100%,460px);max-width:none;max-height:calc(100dvh - 12px);overflow:auto;margin:0 auto;padding:0;border:1px solid #576356;border-radius:25px 25px 0 0;background:#1c231e;color:var(--ink);box-shadow:0 -12px 95px #0009}
+.power-sheet::backdrop{background:#090b0bd1;backdrop-filter:blur(5px)}
+.sheet{padding:12px 18px max(22px,env(safe-area-inset-bottom));display:grid;gap:14px}
+.sheet-handle{width:36px;height:4px;border-radius:20px;margin:0 auto 3px;background:#788477}
+.sheet h2{font-size:1.75rem}.sheet h2:focus{outline:none}.sheet p{margin:0;color:var(--muted);font-size:.88rem;line-height:1.45}.sheet p.inline-error{color:var(--red)}
+.sheet-actions{display:grid;grid-template-columns:auto 1fr;gap:8px}
+.confirm{background:var(--lime);color:#202717;border:0;border-radius:10px;padding:8px 12px;font-weight:750;font-size:.88rem}
+.confirm.destructive{background:#ffb5b4;color:#361919}
+@media(min-width:540px){
+  .shell{padding-inline:24px}.masthead{min-height:88px}.machine{min-height:365px;padding:23px}.orbit{width:242px}.orbit.inner{width:186px}.orbit.cross{width:300px}
+  .tower{transform:translate(-50%,-50%) rotate(-9deg) scale(1.18)}
+  .power-sheet{inset:0;margin:auto;border-radius:24px}.sheet{padding:22px}.sheet-handle{display:none}
+  .add-form{grid-template-columns:1fr 1fr auto;align-items:end}
 }
-
-body {
-    margin: 0
+@media(min-width:820px){
+  .shell{padding-inline:32px}.masthead{min-height:100px}.console{grid-template-columns:minmax(0,1.6fr) minmax(0,.95fr);gap:12px}.machine{min-height:400px;padding:24px 28px}
+  .controls{grid-template-rows:1.25fr 1fr 1fr;gap:12px}.command{padding:16px 20px;grid-template-columns:41px minmax(0,1fr) 20px;gap:12px}.command strong{font-size:1.23rem}.command small{font-size:.83rem}
+  .command-icon{width:36px;height:36px}.clock::after{left:17px;top:12px}.inventory{margin-top:38px}
+  .art{inset:24px 0 62px}.orbit{left:72%;width:250px}.orbit.inner{width:188px}.orbit.cross{width:312px}.tower{left:72%;transform:translate(-50%,-50%) rotate(-9deg) scale(1.31)}
 }
-
-.page {
-    max-width: 1100px;
-    margin: auto;
-    padding: 48px 24px
-}
-
-header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 32px
-}
-
-.header-actions { display: flex; gap: 10px; }
-
-.brand-dot { color: #6ce8c6; }
-.power-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
-.power-form { align-items: end; }
-.power-form h2, .power-form p { margin: 0; }
-.power-form label { display: grid; gap: 6px; }
-.danger { background: #54283c; color: #ffdbe2; }
-.feedback { color: #6ce8c6; }
-
-h1 {
-    font-size: clamp(2rem, 5vw, 3.5rem);
-    margin: .2rem 0
-}
-
-.muted {
-    color: #8f9bb1
-}
-
-.grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-    gap: 20px
-}
-
-.card {
-    background: #141b2d;
-    border: 1px solid #26314a;
-    border-radius: 20px;
-    padding: 24px
-}
-
-.device {
-    min-height: 190px;
-    display: flex;
-    flex-direction: column
-}
-
-.device h2 {
-    font-size: 1.5rem;
-    margin: 28px 0 8px
-}
-
-.status {
-    color: #ff8e8e;
-    display: flex;
-    gap: 8px;
-    align-items: center
-}
-
-.status.starting { color: #ffd166; }
-.status.online { color: #65e6a0; }
-.status.offline { color: #ff8e8e; }
-
-.status span {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: currentColor
-}
-
-.actions {
-    margin-top: auto;
-    display: flex;
-    gap: 10px
-}
-
-button {
-    border: 0;
-    border-radius: 12px;
-    padding: 13px 18px;
-    font-weight: 700;
-    cursor: pointer
-}
-
-button:disabled { opacity: .6; cursor: wait; }
-.secondary { background: #26314a; color: #c3cceb; }
-.discovery { margin-bottom: 24px; }
-.discovery h2 { margin-top: 0; }
-.found { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 12px 0; border-top: 1px solid #26314a; }
-.found small { display: block; color: #8f9bb1; margin-top: 4px; }
-
-.primary {
-    background: #7185ff;
-    color: white
-}
-
-.wake {
-    background: #263b67;
-    color: #b9c9ff;
-    flex: 1
-}
-
-.delete {
-    background: transparent;
-    color: #a6aec0;
-    font-size: 1.4rem
-}
-
-.form {
-    display: flex;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-bottom: 24px
-}
-
-input {
-    background: #0e1526;
-    border: 1px solid #34405d;
-    border-radius: 10px;
-    padding: 13px;
-    color: white;
-    min-width: 160px
-}
-
-.error {
-    color: #ff8e8e
-}
-
-.empty {
-    grid-column: 1/-1;
-    text-align: center;
-    padding: 60px
-}
-@media (max-width: 560px) {
-    header { align-items: flex-start; flex-direction: column; gap: 14px; }
-    .grid { grid-template-columns: 1fr; }
-}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 </style>
